@@ -1,0 +1,4 @@
+# FocalTech FT9201 / FT9338W fingerprint reader (2808:93a9)
+# Grant the logged-in seat user access for `ofr capture`, `ofr info` and
+# diagnostics. The ofrd daemon runs as root and does not need this rule.
+SUBSYSTEM=="usb", ATTR{idVendor}=="2808", ATTR{idProduct}=="93a9", TAG+="uaccess"

@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=net.reactivated.Fprint
+Exec=/usr/local/bin/ofr daemon
+User=root
+SystemdService=ofrd.service
