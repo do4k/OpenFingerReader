@@ -226,6 +226,7 @@ if [ "$NO_DEPS" = 0 ]; then
     if [ "${#PACKAGES[@]}" -gt 0 ]; then
         say "Installing system packages"
         info "${PACKAGES[*]}"
+        run_root apt-get update -qq || warn "apt-get update failed; trying the existing package lists"
         if ! run_root apt-get install -y --no-install-recommends "${PACKAGES[@]}"; then
             die "apt could not install the packages above.
 This project does not need libcairo2-dev, libglib2.0-dev or libgusb-dev,
