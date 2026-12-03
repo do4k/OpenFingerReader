@@ -518,16 +518,16 @@ impl Device {
         let uid = caller_uid(conn, header).await?;
         {
             let mut state = lock(&self.state);
-            let owner = state
-                .claimed_by
-                .clone()
-                .ok_or_else(|| FprintError::ClaimDevice("the device is not claimed".into()))?;
+            let Some(owner) = state.claimed_by.clone() else {
+                // Stop is idempotent: KDE's fingerprint dialog calls it during
+                // cleanup even when the action already finished or was never
+                // started, and shows any error it receives.
+                return Ok(());
+            };
             authorize(uid, &owner)?;
 
             let Some(action) = state.busy.take() else {
-                return Err(FprintError::NoActionInProgress(
-                    "no action is in progress".into(),
-                ));
+                return Ok(());
             };
             let matches = matches!(
                 (&action.kind, enroll),

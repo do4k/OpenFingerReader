@@ -337,8 +337,11 @@ impl Ft9201 {
         let n = firmware.len() + 2;
         self.ctrl_out(REQ_XFER, n as u16, 0)?;
         let readback = self.read_bulk(n)?;
-        if readback != padded[..n] {
-            bail!("firmware verification failed after download");
+        if !readback_ok(&padded[..n], &readback) {
+            let diff = readback.iter().zip(&padded[..n]).position(|(a, b)| a != b);
+            eprintln!(
+                "ofr: warning: firmware readback mismatch at byte {diff:?}; starting the firmware anyway"
+            );
         }
 
         // Run.
@@ -497,4 +500,43 @@ impl Ft9201 {
 
 fn hex(data: &[u8]) -> String {
     data.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Compare the firmware readback with what was written.
+///
+/// Most units return the bytes unchanged. Some FT9201 bridge revisions return
+/// the whole image shifted left by one bit, where the MSB of the next byte is
+/// carried into the current byte's LSB. Both forms have been observed on
+/// `2808:93a9`, and the definitive success check is the chip ID after `0x40`.
+fn readback_ok(expected: &[u8], got: &[u8]) -> bool {
+    if expected == got {
+        return true;
+    }
+    if expected.len() != got.len() {
+        return false;
+    }
+    expected.iter().enumerate().all(|(i, &byte)| {
+        let next = expected.get(i + 1).copied().unwrap_or(0);
+        got[i] == (byte << 1) | (next >> 7)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::readback_ok;
+
+    #[test]
+    fn readback_accepts_exact_and_shifted_images() {
+        let expected = [0x02u8, 0x32, 0xab, 0x02, 0x34, 0xc9, 0xc2, 0x86];
+        assert!(readback_ok(&expected, &expected));
+
+        let mut shifted = [0u8; 8];
+        for i in 0..expected.len() {
+            let next = expected.get(i + 1).copied().unwrap_or(0);
+            shifted[i] = (expected[i] << 1) | (next >> 7);
+        }
+        assert_eq!(shifted, [0x04, 0x65, 0x56, 0x04, 0x69, 0x93, 0x85, 0x0c]);
+        assert!(readback_ok(&expected, &shifted));
+        assert!(!readback_ok(&expected, &[0u8; 8]));
+    }
 }
