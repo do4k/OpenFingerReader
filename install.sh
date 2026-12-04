@@ -346,6 +346,17 @@ if have pam-auth-update; then
         warn "could not enable the PAM profile automatically"
         info "Run: sudo pam-auth-update --enable fprintd"
     fi
+
+    # The default pam_fprintd timeout in Ubuntu is 10 s. The FT9348W firmware
+    # takes a few seconds to boot and arm the scan engine, so give PAM more
+    # time and allow retries. Keep the generated profile in sync as well.
+    if [ -f /usr/share/pam-configs/fprintd ]; then
+        run_root sed -i 's/max-tries=1 timeout=10/max-tries=3 timeout=30/g' /usr/share/pam-configs/fprintd || true
+    fi
+    if [ -f /etc/pam.d/common-auth ]; then
+        run_root sed -i -E 's/(pam_fprintd\.so).*/\1 max-tries=3 timeout=30/' /etc/pam.d/common-auth || true
+        ok "pam_fprintd timeout raised to 30 s (3 tries)"
+    fi
 else
     warn "pam-auth-update not found; enable pam_fprintd in /etc/pam.d manually"
 fi

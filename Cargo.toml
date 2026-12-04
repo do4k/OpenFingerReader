@@ -1,6 +1,6 @@
 [package]
 name = "openfingerprint"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 license = "LGPL-2.1-or-later"
 description = "Open driver and fprintd-compatible daemon for the FocalTech FT9201 / FT9338W fingerprint reader (2808:93a9)"
