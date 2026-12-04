@@ -384,7 +384,6 @@ impl Device {
             (owner, id, cancel)
         };
 
-        emit_selected(conn, &finger).await;
         emit_props(conn, false, false).await;
         let conn = conn.clone();
         let state = Arc::clone(&self.state);
@@ -867,8 +866,9 @@ async fn run_verify(
 ) {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let cancel_worker = Arc::clone(&cancel);
+    let worker_finger = finger.clone();
     let handle = tokio::task::spawn_blocking(move || {
-        verify_worker(usb_lock, username, finger, cancel_worker, tx)
+        verify_worker(usb_lock, username, worker_finger, cancel_worker, tx)
     });
 
     while let Some(event) = rx.recv().await {
@@ -882,6 +882,7 @@ async fn run_verify(
                     s.finger_needed = true;
                     s.finger_present = false;
                 }
+                emit_selected(&conn, &finger).await;
                 emit_props(&conn, false, true).await;
             }
             Event::FingerPresent(present) => {
