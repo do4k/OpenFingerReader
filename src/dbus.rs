@@ -219,6 +219,17 @@ fn progress(stage: usize, total: usize) {
     let _ = std::io::stdout().flush();
 }
 
+async fn wait_for_ready(proxy: &DeviceProxy<'_>, timeout: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        if proxy.finger_needed().await.unwrap_or(false) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
 pub async fn enroll(user: &str, finger: &str, replace: bool) -> Result<()> {
     if !storage::is_finger(finger) {
         bail!(
@@ -259,8 +270,11 @@ pub async fn enroll(user: &str, finger: &str, replace: bool) -> Result<()> {
         return Err(map_error(e));
     }
 
+    if !wait_for_ready(&proxy, Duration::from_secs(20)).await {
+        ui::warn("the sensor did not report ready; touch the reader when it is armed");
+    }
     ui::info(&format!(
-        "Touch the reader with your {} and lift it after each beep-less capture.",
+        "Touch the reader with your {} and hold it for 1–2 seconds, then lift.",
         ui::bold(finger)
     ));
     ui::info("Vary the position slightly between touches (centre, tip, sides).");
@@ -364,7 +378,10 @@ pub async fn verify(user: &str, finger: &str) -> Result<()> {
         return Err(map_error(e));
     }
 
-    ui::info("Touch the reader with the enrolled finger.");
+    if !wait_for_ready(&proxy, Duration::from_secs(20)).await {
+        ui::warn("the sensor did not report ready; touch the reader when it is armed");
+    }
+    ui::info("Touch the reader with the enrolled finger and hold it for 1–2 seconds.");
 
     let mut ok = false;
     let mut interrupted = false;

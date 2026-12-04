@@ -312,6 +312,8 @@ fn info() -> Result<()> {
 
 fn capture(out: &Path, raw: Option<&Path>, timeout_secs: u64) -> Result<()> {
     let mut sensor = usb::Ft9201::open().context("opening the sensor")?;
+    ui::info("Arming the sensor (this takes a few seconds)…");
+    sensor.prepare().context("arming the sensor")?;
     ui::info(&format!(
         "Place a finger on the reader (waiting up to {timeout_secs}s)…"
     ));

@@ -318,11 +318,11 @@ impl Device {
                 cancel: Arc::clone(&cancel),
             });
             state.finger_present = false;
-            state.finger_needed = true;
+            state.finger_needed = false;
             (owner, id, cancel)
         };
 
-        emit_props(conn, false, true).await;
+        emit_props(conn, false, false).await;
         let conn = conn.clone();
         let state = Arc::clone(&self.state);
         let usb_lock = Arc::clone(&self.usb_lock);
@@ -380,12 +380,12 @@ impl Device {
                 cancel: Arc::clone(&cancel),
             });
             state.finger_present = false;
-            state.finger_needed = true;
+            state.finger_needed = false;
             (owner, id, cancel)
         };
 
         emit_selected(conn, &finger).await;
-        emit_props(conn, false, true).await;
+        emit_props(conn, false, false).await;
         let conn = conn.clone();
         let state = Arc::clone(&self.state);
         let usb_lock = Arc::clone(&self.usb_lock);
@@ -553,6 +553,7 @@ impl Device {
 /* ------------------------------------------------------------------------- */
 
 enum Event {
+    Ready,
     FingerPresent(bool),
     Stage(usize),
     Retry(String),
@@ -583,6 +584,8 @@ fn enroll_worker(
         }
         let mut sensor = Ft9201::open().map_err(CaptureError::Other)?;
         let shape = sensor.info.shape;
+        sensor.prepare().map_err(CaptureError::Other)?;
+        let _ = tx.send(Event::Ready);
 
         let deadline = Instant::now() + Duration::from_secs(180);
         let mut images: Vec<Vec<u8>> = Vec::with_capacity(NUM_ENROLL_STAGES);
@@ -675,6 +678,8 @@ fn verify_worker(
 
         let mut sensor = Ft9201::open().map_err(CaptureError::Other)?;
         let shape = sensor.info.shape;
+        sensor.prepare().map_err(CaptureError::Other)?;
+        let _ = tx.send(Event::Ready);
         let mut templates: Vec<Vec<u8>> = Vec::new();
         for template in stored {
             if template.shape == shape {
@@ -709,7 +714,10 @@ fn verify_worker(
             let _ = tx.send(Event::FingerPresent(true));
 
             let cov = coverage(&frame, shape);
-            debug(&format!("verify coverage {cov:.2}"));
+            eprintln!(
+                "ofrd: verify frame coverage {cov:.2} ({}x{})",
+                shape.w, shape.h
+            );
             if cov < MIN_COVERAGE {
                 let _ = tx.send(Event::Retry("verify-finger-not-centered".into()));
                 let _ = sensor.wait_for_lift(
@@ -725,9 +733,10 @@ fn verify_worker(
         let threshold = crate::threshold();
         let probe = preprocess(&frame, shape);
         let mut best = -1.0f64;
-        for template in &templates {
+        for (index, template) in templates.iter().enumerate() {
             let templ = preprocess(template, shape);
             let score = match_score(&templ, &probe, threshold);
+            eprintln!("ofrd: verify template {index}: score {score:.3}");
             if score > best {
                 best = score;
             }
@@ -735,9 +744,12 @@ fn verify_worker(
                 break;
             }
         }
-        debug(&format!(
-            "verify best score {best:.3} (threshold {threshold:.2})"
-        ));
+        eprintln!(
+            "ofrd: verify result: {}x{} templates {} best {best:.3} threshold {threshold:.2}",
+            shape.w,
+            shape.h,
+            templates.len()
+        );
 
         // Give the sensor a moment to see the finger lifted before the next
         // VerifyStart (pam_fprintd retries up to three times).
@@ -784,6 +796,14 @@ async fn run_enroll(
             break;
         }
         match event {
+            Event::Ready => {
+                {
+                    let mut s = lock(&state);
+                    s.finger_needed = true;
+                    s.finger_present = false;
+                }
+                emit_props(&conn, false, true).await;
+            }
             Event::FingerPresent(present) => {
                 {
                     let mut s = lock(&state);
@@ -856,6 +876,14 @@ async fn run_verify(
             break;
         }
         match event {
+            Event::Ready => {
+                {
+                    let mut s = lock(&state);
+                    s.finger_needed = true;
+                    s.finger_present = false;
+                }
+                emit_props(&conn, false, true).await;
+            }
             Event::FingerPresent(present) => {
                 {
                     let mut s = lock(&state);

@@ -131,6 +131,8 @@ pub struct Ft9201 {
     /// The first arm after opening needs a quiet settle period before the
     /// low-power finger scan starts; the reference driver sleeps 5 s.
     settled: bool,
+    /// The sensor is already armed and ready for the next touch.
+    prepared: bool,
     pub info: SensorInfo,
 }
 
@@ -169,6 +171,7 @@ impl Ft9201 {
             writer,
             last_image: None,
             settled: false,
+            prepared: false,
             info: SensorInfo {
                 // Replaced during initialisation.
                 shape: Shape::FT9348W,
@@ -585,6 +588,22 @@ impl Ft9201 {
         Ok(Some(image))
     }
 
+    /// Arm the scan engine and give the 96x96 firmware time to enter
+    /// low-power finger-detect mode. Call this before showing the user a
+    /// "touch the reader" prompt.
+    pub fn prepare(&mut self) -> Result<()> {
+        if self.prepared {
+            return Ok(());
+        }
+        self.arm()?;
+        if !self.settled {
+            std::thread::sleep(Duration::from_secs(5));
+            self.settled = true;
+        }
+        self.prepared = true;
+        Ok(())
+    }
+
     /// Wait for a new finger touch and return a fresh frame.
     ///
     /// Returns `Ok(None)` on timeout and `Err(CaptureError::Cancelled)` when
@@ -594,8 +613,13 @@ impl Ft9201 {
         timeout: Duration,
         cancelled: impl Fn() -> bool,
     ) -> std::result::Result<Option<Vec<u8>>, CaptureError> {
+        if !self.prepared {
+            self.prepare()?;
+        }
+        self.prepared = false;
         let deadline = Instant::now() + timeout;
-        let mut armed = false;
+        let mut armed = true;
+        let mut last_arm = Instant::now();
 
         loop {
             if cancelled() {
@@ -606,14 +630,18 @@ impl Ft9201 {
             }
             if !armed {
                 self.arm()?;
-                if !self.settled {
-                    std::thread::sleep(Duration::from_secs(5));
-                    self.settled = true;
-                }
+                last_arm = Instant::now();
                 armed = true;
             }
 
             if !self.finger_present()? {
+                // A finger that was already present when the sensor armed may
+                // not generate an edge. Re-arm periodically (the reference
+                // Python implementation does this on every loop).
+                if last_arm.elapsed() >= Duration::from_secs(2) {
+                    self.arm()?;
+                    last_arm = Instant::now();
+                }
                 std::thread::sleep(POLL);
                 continue;
             }
