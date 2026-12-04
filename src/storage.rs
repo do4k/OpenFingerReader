@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 //! Template storage.
 //!
-//! The daemon stores the raw enrollment images (10 x 88 x 88 bytes) in a small
-//! versioned container. Files live under `/var/lib/openfingerprint` and are
-//! only readable by root, matching fprintd's storage model.
+//! The daemon stores the raw enrollment images in a small versioned container.
+//! Files live under `/var/lib/openfingerprint` and are only readable by root,
+//! matching fprintd's storage model. The header records the image dimensions so
+//! 88x88 and 96x96 templates can coexist.
 
 use std::fs;
 use std::io::Write;
@@ -12,7 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
-use crate::matcher::{IMG_H, IMG_SIZE, IMG_W};
+use crate::matcher::Shape;
 
 const MAGIC: &[u8; 8] = b"OFRPRINT";
 const VERSION: u8 = 1;
@@ -30,6 +31,12 @@ pub const FINGERS: &[&str] = &[
     "right-ring-finger",
     "right-little-finger",
 ];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Template {
+    pub shape: Shape,
+    pub images: Vec<Vec<u8>>,
+}
 
 pub fn is_finger(name: &str) -> bool {
     FINGERS.contains(&name)
@@ -86,21 +93,32 @@ fn ensure_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn encode(images: &[Vec<u8>]) -> Result<Vec<u8>> {
+pub fn encode(shape: Shape, images: &[Vec<u8>]) -> Result<Vec<u8>> {
     if images.is_empty() {
         bail!("template must contain at least one image");
     }
-    let mut out = Vec::with_capacity(HEADER_LEN + images.len() * IMG_SIZE + 32);
+    if shape.w == 0 || shape.h == 0 || shape.w > 255 || shape.h > 255 {
+        bail!("unsupported template dimensions");
+    }
+    let body = images
+        .len()
+        .checked_mul(shape.size())
+        .context("template is too large")?;
+    let mut out = Vec::with_capacity(HEADER_LEN + body + 32);
     out.extend_from_slice(MAGIC);
     out.push(VERSION);
-    out.push(IMG_W as u8);
-    out.push(IMG_H as u8);
+    out.push(shape.w as u8);
+    out.push(shape.h as u8);
     out.push(images.len() as u8);
     out.extend_from_slice(&[0u8; 4]);
 
     for image in images {
-        if image.len() != IMG_SIZE {
-            bail!("template image has the wrong size");
+        if image.len() != shape.size() {
+            bail!(
+                "template image has {} bytes, expected {}",
+                image.len(),
+                shape.size()
+            );
         }
         out.extend_from_slice(image);
     }
@@ -110,7 +128,7 @@ pub fn encode(images: &[Vec<u8>]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-pub fn decode(data: &[u8]) -> Result<Vec<Vec<u8>>> {
+pub fn decode(data: &[u8]) -> Result<Template> {
     if data.len() < HEADER_LEN + 32 {
         bail!("template file is truncated");
     }
@@ -120,15 +138,22 @@ pub fn decode(data: &[u8]) -> Result<Vec<Vec<u8>>> {
     if data[8] != VERSION {
         bail!("unsupported template version {}", data[8]);
     }
-    if data[9] as usize != IMG_W || data[10] as usize != IMG_H {
-        bail!("template image size is not {IMG_W}x{IMG_H}");
+    let shape = Shape {
+        w: data[9] as usize,
+        h: data[10] as usize,
+    };
+    if shape.w == 0 || shape.h == 0 {
+        bail!("template has invalid dimensions");
     }
     let count = data[11] as usize;
     if count == 0 {
         bail!("template contains no images");
     }
 
-    let body_len = HEADER_LEN + count * IMG_SIZE;
+    let body_len = count
+        .checked_mul(shape.size())
+        .and_then(|n| n.checked_add(HEADER_LEN))
+        .context("template size overflow")?;
     if data.len() != body_len + 32 {
         bail!("template file has an unexpected size");
     }
@@ -140,18 +165,18 @@ pub fn decode(data: &[u8]) -> Result<Vec<Vec<u8>>> {
 
     let mut images = Vec::with_capacity(count);
     for i in 0..count {
-        let start = HEADER_LEN + i * IMG_SIZE;
-        images.push(data[start..start + IMG_SIZE].to_vec());
+        let start = HEADER_LEN + i * shape.size();
+        images.push(data[start..start + shape.size()].to_vec());
     }
-    Ok(images)
+    Ok(Template { shape, images })
 }
 
-pub fn save(username: &str, finger: &str, images: &[Vec<u8>]) -> Result<PathBuf> {
+pub fn save(username: &str, finger: &str, shape: Shape, images: &[Vec<u8>]) -> Result<PathBuf> {
     ensure_dir(&root())?;
     let dir = user_dir(username)?;
     ensure_dir(&dir)?;
     let path = template_path(username, finger)?;
-    let data = encode(images)?;
+    let data = encode(shape, images)?;
 
     let tmp = dir.join(format!(".{finger}.tmp-{}", std::process::id()));
     let mut file = fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
@@ -166,7 +191,7 @@ pub fn save(username: &str, finger: &str, images: &[Vec<u8>]) -> Result<PathBuf>
     Ok(path)
 }
 
-pub fn load(username: &str, finger: &str) -> Result<Vec<Vec<u8>>> {
+pub fn load(username: &str, finger: &str) -> Result<Template> {
     let path = template_path(username, finger)?;
     let data = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     decode(&data)
@@ -236,10 +261,13 @@ mod tests {
         // SAFETY: ENV_LOCK serialises every test that reads the variable.
         unsafe { std::env::set_var("OFR_STATE_DIR", &dir) };
 
-        let images = vec![vec![7u8; IMG_SIZE], vec![9u8; IMG_SIZE]];
-        let path = save("alice", "right-index-finger", &images).unwrap();
+        let shape = Shape::FT9348W;
+        let images = vec![vec![7u8; shape.size()], vec![9u8; shape.size()]];
+        let path = save("alice", "right-index-finger", shape, &images).unwrap();
         assert!(path.is_file());
-        assert_eq!(load("alice", "right-index-finger").unwrap(), images);
+        let loaded = load("alice", "right-index-finger").unwrap();
+        assert_eq!(loaded.shape, shape);
+        assert_eq!(loaded.images, images);
         assert_eq!(list("alice").unwrap(), vec!["right-index-finger"]);
         assert!(exists("alice", "right-index-finger"));
         delete("alice", "right-index-finger").unwrap();
@@ -257,9 +285,17 @@ mod tests {
 
     #[test]
     fn detects_corruption() {
-        let mut data = encode(&[vec![1u8; IMG_SIZE]]).unwrap();
+        let mut data = encode(Shape::FT9338W, &[vec![1u8; Shape::FT9338W.size()]]).unwrap();
         let last = data.len() - 1;
         data[last] ^= 0xff;
         assert!(decode(&data).is_err());
+    }
+
+    #[test]
+    fn shape_is_stored() {
+        for shape in [Shape::FT9338W, Shape::FT9348W] {
+            let data = encode(shape, &[vec![3u8; shape.size()]]).unwrap();
+            assert_eq!(decode(&data).unwrap().shape, shape);
+        }
     }
 }

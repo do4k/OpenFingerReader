@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-//! Image correlation matcher for the 88x88 FT9338W sensor.
+//! Image correlation matcher for the FocalTech area sensors.
 //!
-//! This is a direct Rust port of `ft9338w_match.c` from
+//! Direct Rust port of `ft9338w_match.c` from
 //! <https://github.com/sevir/fingerprint_reader_FocalTech_FT9201>
-//! (LGPL-2.1-or-later, Copyright (C) 2026 jose@digio.es). The algorithm is
-//! kept bit-for-bit equivalent so scores and thresholds stay the same.
+//! (LGPL-2.1-or-later, Copyright (C) 2026 jose@digio.es), generalised to
+//! handle both the 88x88 FT9338W and the 96x96 FT9348W variants.
 //!
 //! The sensor is only about 5 mm across, far too small for minutiae matching.
 //! Instead each image is:
@@ -16,9 +16,25 @@
 //!    +/-20 px (coarse 2 px, then 1 px refinement), requiring at least 35 %
 //!    overlap.
 
-pub const IMG_W: usize = 88;
-pub const IMG_H: usize = 88;
-pub const IMG_SIZE: usize = IMG_W * IMG_H;
+/// Sensor image dimensions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shape {
+    pub w: usize,
+    pub h: usize,
+}
+
+impl Shape {
+    pub const FT9338W: Shape = Shape { w: 88, h: 88 };
+    pub const FT9348W: Shape = Shape { w: 96, h: 96 };
+
+    pub const fn size(self) -> usize {
+        self.w * self.h
+    }
+
+    pub fn label(self) -> String {
+        format!("{}x{}", self.w, self.h)
+    }
+}
 
 const SIGMA_FINE: f64 = 0.8;
 const SIGMA_COARSE: f64 = 4.0;
@@ -31,13 +47,15 @@ const MIN_OVERLAP: f64 = 0.35;
 /// A normalised, band-pass filtered image ready for matching.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Preprocessed {
+    pub shape: Shape,
     pub px: Vec<f32>,
 }
 
 impl Preprocessed {
-    fn new() -> Self {
+    fn new(shape: Shape) -> Self {
         Self {
-            px: vec![0.0; IMG_SIZE],
+            shape,
+            px: vec![0.0; shape.size()],
         }
     }
 }
@@ -50,69 +68,75 @@ fn reflect(mut i: i32, n: i32) -> i32 {
     i
 }
 
-fn gaussian_blur(src: &[f32], dst: &mut [f32], sigma: f64) {
+fn gaussian_blur(src: &[f32], dst: &mut [f32], shape: Shape, sigma: f64) {
+    let (w, h) = (shape.w, shape.h);
     let radius = (4.0 * sigma + 0.5) as i32;
     let mut kernel = vec![0.0f32; (2 * radius + 1) as usize];
-    let mut tmp = vec![0.0f32; IMG_SIZE];
+    let mut tmp = vec![0.0f32; shape.size()];
     let mut sum = 0.0f64;
 
     for k in -radius..=radius {
-        let w = (-0.5 * f64::from(k) * f64::from(k) / (sigma * sigma)).exp();
-        kernel[(k + radius) as usize] = w as f32;
-        sum += w;
+        let weight = (-0.5 * f64::from(k) * f64::from(k) / (sigma * sigma)).exp();
+        kernel[(k + radius) as usize] = weight as f32;
+        sum += weight;
     }
     for k in &mut kernel {
         *k = (f64::from(*k) / sum) as f32;
     }
 
-    for y in 0..IMG_H {
-        for x in 0..IMG_W {
+    for y in 0..h {
+        for x in 0..w {
             let mut acc = 0.0f32;
             for k in -radius..=radius {
-                let sx = reflect(x as i32 + k, IMG_W as i32) as usize;
-                acc += kernel[(k + radius) as usize] * src[y * IMG_W + sx];
+                let sx = reflect(x as i32 + k, w as i32) as usize;
+                acc += kernel[(k + radius) as usize] * src[y * w + sx];
             }
-            tmp[y * IMG_W + x] = acc;
+            tmp[y * w + x] = acc;
         }
     }
 
-    for y in 0..IMG_H {
-        for x in 0..IMG_W {
+    for y in 0..h {
+        for x in 0..w {
             let mut acc = 0.0f32;
             for k in -radius..=radius {
-                let sy = reflect(y as i32 + k, IMG_H as i32) as usize;
-                acc += kernel[(k + radius) as usize] * tmp[sy * IMG_W + x];
+                let sy = reflect(y as i32 + k, h as i32) as usize;
+                acc += kernel[(k + radius) as usize] * tmp[sy * w + x];
             }
-            dst[y * IMG_W + x] = acc;
+            dst[y * w + x] = acc;
         }
     }
 }
 
 /// Band-pass filter and local contrast normalise one raw 8-bit frame.
-pub fn preprocess(raw: &[u8]) -> Preprocessed {
-    assert_eq!(raw.len(), IMG_SIZE, "raw image must be {IMG_SIZE} bytes");
+pub fn preprocess(raw: &[u8], shape: Shape) -> Preprocessed {
+    assert_eq!(
+        raw.len(),
+        shape.size(),
+        "raw image must be {} bytes",
+        shape.size()
+    );
 
-    let mut img = vec![0.0f32; IMG_SIZE];
-    let mut fine = vec![0.0f32; IMG_SIZE];
-    let mut coarse = vec![0.0f32; IMG_SIZE];
-    let mut energy = vec![0.0f32; IMG_SIZE];
+    let mut img = vec![0.0f32; shape.size()];
+    let mut fine = vec![0.0f32; shape.size()];
+    let mut coarse = vec![0.0f32; shape.size()];
+    let mut energy = vec![0.0f32; shape.size()];
 
     for (dst, &src) in img.iter_mut().zip(raw) {
         *dst = f32::from(src);
     }
 
-    gaussian_blur(&img, &mut fine, SIGMA_FINE);
-    gaussian_blur(&fine, &mut coarse, SIGMA_COARSE);
+    gaussian_blur(&img, &mut fine, shape, SIGMA_FINE);
+    gaussian_blur(&fine, &mut coarse, shape, SIGMA_COARSE);
 
-    for i in 0..IMG_SIZE {
+    for i in 0..shape.size() {
         fine[i] -= coarse[i];
         img[i] = fine[i] * fine[i];
     }
 
-    gaussian_blur(&img, &mut energy, SIGMA_COARSE);
+    gaussian_blur(&img, &mut energy, shape, SIGMA_COARSE);
 
-    let mut out = Preprocessed::new();
-    for i in 0..IMG_SIZE {
+    let mut out = Preprocessed::new(shape);
+    for i in 0..shape.size() {
         out.px[i] = fine[i] / (energy[i].sqrt() + 1e-3f32);
     }
     out
@@ -120,20 +144,26 @@ pub fn preprocess(raw: &[u8]) -> Preprocessed {
 
 /// Fraction of 8x8 blocks that contain enough ridge contrast to be usable.
 /// The driver requires at least 0.55 before accepting a frame.
-pub fn coverage(raw: &[u8]) -> f64 {
-    assert_eq!(raw.len(), IMG_SIZE, "raw image must be {IMG_SIZE} bytes");
+pub fn coverage(raw: &[u8], shape: Shape) -> f64 {
+    assert_eq!(
+        raw.len(),
+        shape.size(),
+        "raw image must be {} bytes",
+        shape.size()
+    );
+    let (w, h) = (shape.w, shape.h);
     let mut covered = 0usize;
     let mut total = 0usize;
 
     let mut by = 0;
-    while by + 8 <= IMG_H {
+    while by + 8 <= h {
         let mut bx = 0;
-        while bx + 8 <= IMG_W {
+        while bx + 8 <= w {
             let mut sum = 0.0f64;
             let mut sum2 = 0.0f64;
             for y in by..by + 8 {
                 for x in bx..bx + 8 {
-                    let v = f64::from(raw[y * IMG_W + x]);
+                    let v = f64::from(raw[y * w + x]);
                     sum += v;
                     sum2 += v * v;
                 }
@@ -151,15 +181,16 @@ pub fn coverage(raw: &[u8]) -> f64 {
     covered as f64 / total as f64
 }
 
-fn rotate(src: &[f32], dst: &mut [f32], degrees: f64) {
+fn rotate(src: &[f32], dst: &mut [f32], shape: Shape, degrees: f64) {
+    let (w, h) = (shape.w, shape.h);
     // Bilinear rotation about the image centre, zero outside (scipy order=1).
     let a = degrees * std::f64::consts::PI / 180.0;
     let (c, s) = (a.cos(), a.sin());
-    let cx = (IMG_W - 1) as f64 / 2.0;
-    let cy = (IMG_H - 1) as f64 / 2.0;
+    let cx = (w - 1) as f64 / 2.0;
+    let cy = (h - 1) as f64 / 2.0;
 
-    for y in 0..IMG_H {
-        for x in 0..IMG_W {
+    for y in 0..h {
+        for x in 0..w {
             let sx = c * (x as f64 - cx) - s * (y as f64 - cy) + cx;
             let sy = s * (x as f64 - cx) + c * (y as f64 - cy) + cy;
             let x0 = sx.floor() as i32;
@@ -174,32 +205,25 @@ fn rotate(src: &[f32], dst: &mut [f32], degrees: f64) {
                     let yy = y0 + dy;
                     let wx = if dx == 1 { fx } else { 1.0 - fx };
                     let wy = if dy == 1 { fy } else { 1.0 - fy };
-                    if xx >= 0 && xx < IMG_W as i32 && yy >= 0 && yy < IMG_H as i32 {
-                        v += wx * wy * f64::from(src[yy as usize * IMG_W + xx as usize]);
+                    if xx >= 0 && xx < w as i32 && yy >= 0 && yy < h as i32 {
+                        v += wx * wy * f64::from(src[yy as usize * w + xx as usize]);
                     }
                 }
             }
-            dst[y * IMG_W + x] = v as f32;
+            dst[y * w + x] = v as f32;
         }
     }
 }
 
-fn ncc_shift(a: &[f32], b: &[f32], dx: i32, dy: i32) -> f64 {
+fn ncc_shift(a: &[f32], b: &[f32], shape: Shape, dx: i32, dy: i32) -> f64 {
+    let (w, h) = (shape.w as i32, shape.h as i32);
     let x0 = if dx < 0 { -dx } else { 0 };
-    let x1 = if dx > 0 {
-        IMG_W as i32 - dx
-    } else {
-        IMG_W as i32
-    };
+    let x1 = if dx > 0 { w - dx } else { w };
     let y0 = if dy < 0 { -dy } else { 0 };
-    let y1 = if dy > 0 {
-        IMG_H as i32 - dy
-    } else {
-        IMG_H as i32
-    };
+    let y1 = if dy > 0 { h - dy } else { h };
     let n = i64::from(x1 - x0) * i64::from(y1 - y0);
 
-    if (n as f64) < MIN_OVERLAP * (IMG_W * IMG_H) as f64 {
+    if (n as f64) < MIN_OVERLAP * (shape.size() as f64) {
         return -1.0;
     }
 
@@ -211,8 +235,8 @@ fn ncc_shift(a: &[f32], b: &[f32], dx: i32, dy: i32) -> f64 {
 
     for y in y0..y1 {
         for x in x0..x1 {
-            let va = f64::from(a[(y * IMG_W as i32 + x) as usize]);
-            let vb = f64::from(b[((y + dy) * IMG_W as i32 + dx + x) as usize]);
+            let va = f64::from(a[(y * w + x) as usize]);
+            let vb = f64::from(b[((y + dy) * w + dx + x) as usize]);
             sa += va;
             sb += vb;
             saa += va * va;
@@ -233,7 +257,12 @@ fn ncc_shift(a: &[f32], b: &[f32], dx: i32, dy: i32) -> f64 {
 /// Best normalised cross-correlation score between a stored template and a
 /// probe image. Scores are in `[-1, 1]`; the default accept threshold is 0.65.
 pub fn match_score(template: &Preprocessed, probe: &Preprocessed, stop_at: f64) -> f64 {
-    let mut rotated = vec![0.0f32; IMG_SIZE];
+    assert_eq!(
+        template.shape, probe.shape,
+        "template and probe dimensions must match"
+    );
+    let shape = template.shape;
+    let mut rotated = vec![0.0f32; shape.size()];
     let mut best = -1.0f64;
     let mut best_rot = 0;
     let mut best_dx = 0;
@@ -243,13 +272,13 @@ pub fn match_score(template: &Preprocessed, probe: &Preprocessed, stop_at: f64) 
         let p = if r == 0 {
             &probe.px
         } else {
-            rotate(&probe.px, &mut rotated, f64::from(r));
+            rotate(&probe.px, &mut rotated, shape, f64::from(r));
             &rotated
         };
 
         for dy in (-SHIFT_MAX..=SHIFT_MAX).step_by(SHIFT_STEP as usize) {
             for dx in (-SHIFT_MAX..=SHIFT_MAX).step_by(SHIFT_STEP as usize) {
-                let s = ncc_shift(&template.px, p, dx, dy);
+                let s = ncc_shift(&template.px, p, shape, dx, dy);
                 if s > best {
                     best = s;
                     best_rot = r;
@@ -268,12 +297,12 @@ pub fn match_score(template: &Preprocessed, probe: &Preprocessed, stop_at: f64) 
     let p = if best_rot == 0 {
         &probe.px
     } else {
-        rotate(&probe.px, &mut rotated, f64::from(best_rot));
+        rotate(&probe.px, &mut rotated, shape, f64::from(best_rot));
         &rotated
     };
     for dy in best_dy - 1..=best_dy + 1 {
         for dx in best_dx - 1..=best_dx + 1 {
-            let s = ncc_shift(&template.px, p, dx, dy);
+            let s = ncc_shift(&template.px, p, shape, dx, dy);
             if s > best {
                 best = s;
             }
@@ -287,9 +316,9 @@ pub fn match_score(template: &Preprocessed, probe: &Preprocessed, stop_at: f64) 
 mod tests {
     use super::*;
 
-    fn synthetic(seed: u32) -> Vec<u8> {
+    fn synthetic(seed: u32, shape: Shape) -> Vec<u8> {
         // Deterministic pseudo-random texture with enough contrast for coverage.
-        let mut out = vec![0u8; IMG_SIZE];
+        let mut out = vec![0u8; shape.size()];
         let mut state = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
         for px in &mut out {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -299,16 +328,24 @@ mod tests {
     }
 
     #[test]
-    fn identical_images_score_one() {
-        let raw = synthetic(1);
-        let p = preprocess(&raw);
+    fn identical_images_score_one_88() {
+        let shape = Shape::FT9338W;
+        let p = preprocess(&synthetic(1, shape), shape);
+        assert!((match_score(&p, &p, 2.0) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn identical_images_score_one_96() {
+        let shape = Shape::FT9348W;
+        let p = preprocess(&synthetic(1, shape), shape);
         assert!((match_score(&p, &p, 2.0) - 1.0).abs() < 1e-6);
     }
 
     #[test]
     fn unrelated_images_score_low() {
-        let a = preprocess(&synthetic(1));
-        let b = preprocess(&synthetic(7));
+        let shape = Shape::FT9348W;
+        let a = preprocess(&synthetic(1, shape), shape);
+        let b = preprocess(&synthetic(7, shape), shape);
         let score = match_score(&a, &b, 2.0);
         assert!(
             score < 0.65,
@@ -318,14 +355,15 @@ mod tests {
 
     #[test]
     fn coverage_counts_textured_area() {
-        let blank = vec![128u8; IMG_SIZE];
-        assert_eq!(coverage(&blank), 0.0);
-        assert!(coverage(&synthetic(3)) > 0.5);
+        let shape = Shape::FT9348W;
+        let blank = vec![128u8; shape.size()];
+        assert_eq!(coverage(&blank, shape), 0.0);
+        assert!(coverage(&synthetic(3, shape), shape) > 0.5);
     }
 
     #[test]
     fn preprocess_rejects_bad_size() {
-        let res = std::panic::catch_unwind(|| preprocess(&[0u8; 10]));
+        let res = std::panic::catch_unwind(|| preprocess(&[0u8; 10], Shape::FT9348W));
         assert!(res.is_err());
     }
 }

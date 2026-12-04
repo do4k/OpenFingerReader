@@ -186,7 +186,9 @@ if [ "$UNINSTALL" = 1 ]; then
     if [ "$PURGE" = 1 ]; then
         run_root rm -rf /var/lib/openfingerprint
         run_root rm -f /usr/lib/firmware/focaltech/ft9338_93a9.bin \
-                      /usr/local/lib/firmware/focaltech/ft9338_93a9.bin
+                      /usr/lib/firmware/focaltech/ft9348_93a9.bin \
+                      /usr/local/lib/firmware/focaltech/ft9338_93a9.bin \
+                      /usr/local/lib/firmware/focaltech/ft9348_93a9.bin
         ok "Removed templates and firmware"
     else
         info "Templates kept in /var/lib/openfingerprint (use --purge to remove)"
@@ -328,7 +330,7 @@ say "Preparing the sensor firmware"
 if run_root /usr/local/bin/ofr firmware status >/dev/null 2>&1; then
     ok "Firmware already installed and valid"
 else
-    info "Extracting the FT9338W firmware from FocalTech's driver package"
+    info "Extracting the FT9338W/FT9348W firmware from FocalTech's driver package"
     run_root /usr/local/bin/ofr firmware extract-vendor --install
     ok "Firmware installed"
 fi
@@ -408,7 +410,7 @@ cat <<EOF
     sudo journalctl -u ofrd -f   # daemon log
 
   Templates: /var/lib/openfingerprint (root only)
-  Firmware:  /usr/lib/firmware/focaltech/ft9338_93a9.bin
+  Firmware:  /usr/lib/firmware/focaltech/ft9338_93a9.bin and ft9348_93a9.bin
   Uninstall: ./install.sh --uninstall
 
   Note: logging in with a fingerprint does not unlock the GNOME/KDE keyring,

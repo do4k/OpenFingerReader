@@ -1,8 +1,17 @@
 # OpenFingerReader
 
 A native **Rust** driver and fprintd-compatible daemon for the cheap
-**FocalTech FT9201 / FT9338W** USB fingerprint reader (`2808:93a9`), the
-"Windows Hello" style reader sold under many names.
+**FocalTech FT9201 / FT9338W / FT9348W** USB fingerprint reader
+(`2808:93a9`), the "Windows Hello" style reader sold under many names.
+
+Both known sensor variants are supported:
+
+| Variant | Image | Firmware |
+| --- | --- | --- |
+| FT9338W | 88×88 | 14184 bytes |
+| FT9348W | 96×96 | 10752 bytes |
+
+The driver boots the firmware on every open and auto-detects the sensor size.
 
 It gives you fingerprint **login, lock screen, `sudo` and polkit** on
 **Kubuntu x86-64**, without patching libfprint or installing C/GLib build
@@ -45,7 +54,7 @@ is no libusb/GLib/cairo development dependency to break `apt`.
 | --- | --- |
 | USB protocol (wake, firmware, capture) | ✅ |
 | Firmware download + checksum verification | ✅ |
-| 88×88 image capture and quality check | ✅ |
+| 88×88 / 96×96 image capture and quality check | ✅ |
 | 10-touch enrollment | ✅ |
 | Verify / identify | ✅ |
 | fprintd-compatible D-Bus service | ✅ |
@@ -147,8 +156,10 @@ implements the normal `net.reactivated.Fprint` API.
 * The sensor has **no firmware in flash**. On every power-up the daemon
   downloads the 14184-byte blob into the sensor's RAM, reads it back, and
   starts it.
-* Frames are 88×88 8-bit grayscale. Enrollment stores 10 of them per finger in
-  `/var/lib/openfingerprint/<user>/<finger>.ofp` (root only, checksummed).
+* Frames are 88×88 or 96×96 8-bit grayscale, depending on the sensor variant.
+  Enrollment stores 10 of them per finger in
+  `/var/lib/openfingerprint/<user>/<finger>.ofp` (root only, checksummed, with
+  the dimensions in the header).
 * Verification band-pass filters the probe and the templates (difference of
   Gaussians), divides by the local RMS, then searches ±20° rotation and ±20 px
   translation for the best normalised cross-correlation. The default accept
@@ -164,8 +175,8 @@ implements the normal `net.reactivated.Fprint` API.
 
 The firmware is FocalTech's property and is **not distributed in this
 repository**. `install.sh` downloads the vendor's libfprint package, verifies
-its SHA-256, extracts only the firmware blob and verifies the blob's own
-SHA-256 (`ca449016…9efc46`) before installing it. To do it manually:
+its SHA-256, extracts **both** firmware images and verifies their own
+SHA-256 hashes before installing them. To do it manually:
 
 ```bash
 sudo ofr firmware extract-vendor --install
@@ -200,7 +211,7 @@ Then `sudo systemctl restart ofrd`.
 
 * While installed, `ofrd` **replaces the distribution fprintd** so that PAM,
   KDE and the `fprintd-*` tools talk to this driver. Only the FT9201
-  (`2808:93a9`) is exposed. If you also use a different fingerprint reader,
+  (`2808:93a9`, both FT9338W and FT9348W variants) is exposed. If you also use a different fingerprint reader,
   uninstall OpenFingerReader (`./install.sh --uninstall`) before relying on it.
 * Enrolling a finger replaces any previous template for that finger only when
   you pass `--replace` (or delete it first).
@@ -265,7 +276,9 @@ service and KDE's lock screen both include `common-auth`.
 
 **Enrollment keeps saying the finger is not centred**
 
-Place the finger flatter and more centrally, with a little pressure. The
+Place the finger flatter and more centrally, with a little pressure. On the
+96×96 FT9348W, keep the finger still for a moment; the firmware boots before
+the first touch and the scan is edge-triggered. The
 coverage check wants textured ridges in at least 55% of the frame. Dry fingers
 sometimes need a light breath.
 

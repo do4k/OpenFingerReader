@@ -1,19 +1,24 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-//! USB protocol for the FocalTech FT9201 / FT9338W (`2808:93a9`).
+//! USB protocol for the FocalTech FT9201 / FT9338W / FT9348W (`2808:93a9`).
 //!
 //! Ported from the libfprint driver `focaltech_ft9338w.c` (LGPL-2.1-or-later,
-//! Copyright (C) 2026 jose@digio.es). Protocol notes:
+//! Copyright (C) 2026 jose@digio.es), plus the 96x96 FT9348W boot sequence
+//! recovered from FocalTech's own driver.
 //!
-//! * the sensor MCU runs from RAM: after power-up the 14184-byte firmware is
-//!   downloaded through the USB bridge, read back, then started with `0x40`;
+//! Protocol notes:
+//! * the sensor MCU runs from RAM: after power-up the firmware is downloaded
+//!   through the USB bridge, read back, then started with `0x40`;
+//! * the 88x88 FT9338W uses a 14184-byte image and a bulk read of 7746 bytes;
+//! * the 96x96 FT9348W uses a 10752-byte image, an extra boot command, and a
+//!   bulk read of 9218 bytes;
 //! * with firmware running, vendor requests `0x3a` / `0x3b` read and write
 //!   sensor registers, and chip ID `0x20` reads `a5 5a`;
 //! * writing `0x76`, `0x1f`, `0x1e` = 1 arms finger detection; `0x43` returns
 //!   1 while a finger is present and register `0x1d` becomes 1 when the
 //!   processed 8-bit frame is ready;
 //! * a frame is fetched with `0x34(0xff)`, `0x34(0x03)`,
-//!   `0x35(len=7746, addr=0x3400)` and a bulk IN on `0x83`; the first two
-//!   bytes are a header.
+//!   `0x35(len, 0x3400)` and a bulk IN on `0x83`; the first two bytes are a
+//!   header.
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -23,7 +28,8 @@ use nusb::MaybeFuture;
 use nusb::io::{EndpointRead, EndpointWrite};
 use nusb::transfer::{Bulk, ControlIn, ControlOut, ControlType, In, Out, Recipient};
 
-use crate::matcher::{IMG_H, IMG_SIZE, IMG_W};
+use crate::firmware::{self, Variant};
+use crate::matcher::Shape;
 
 pub const VID: u16 = 0x2808;
 pub const PID: u16 = 0x93a9;
@@ -35,7 +41,6 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(20);
 const FW_CHUNK: usize = 64;
 const IMG_HDR: usize = 2;
-const IMG_XFER: usize = IMG_SIZE + IMG_HDR;
 
 const REQ_REG_WRITE_BOOT: u8 = 0x03;
 const REQ_BRIDGE_VER: u8 = 0x1a;
@@ -81,8 +86,8 @@ impl From<anyhow::Error> for CaptureError {
 
 #[derive(Debug, Clone)]
 pub struct SensorInfo {
-    pub width: u8,
-    pub height: u8,
+    pub shape: Shape,
+    pub variant: Variant,
     pub firmware_version: u8,
     pub agc_version: u8,
 }
@@ -123,22 +128,16 @@ pub struct Ft9201 {
     reader: EndpointRead<Bulk>,
     writer: EndpointWrite<Bulk>,
     last_image: Option<Vec<u8>>,
+    /// The first arm after opening needs a quiet settle period before the
+    /// low-power finger scan starts; the reference driver sleeps 5 s.
+    settled: bool,
     pub info: SensorInfo,
 }
 
 impl Ft9201 {
-    /// Open and initialise the sensor, loading firmware from the system path
-    /// when the sensor has lost power.
+    /// Open and initialise the sensor, selecting the FT9348W (96x96) or
+    /// FT9338W (88x88) firmware as appropriate.
     pub fn open() -> Result<Self> {
-        let firmware = crate::firmware::read()?;
-        Self::open_with_firmware(&firmware)
-    }
-
-    pub fn open_with_firmware(firmware: &[u8]) -> Result<Self> {
-        if !crate::firmware::is_valid(firmware) {
-            bail!("firmware is invalid (wrong size or checksum)");
-        }
-
         let info = find()?
             .context("fingerprint reader 2808:93a9 not found (is it plugged in and powered?)")?;
         let device = info.open().wait().map_err(|e| {
@@ -169,15 +168,17 @@ impl Ft9201 {
             reader,
             writer,
             last_image: None,
+            settled: false,
             info: SensorInfo {
-                width: IMG_W as u8,
-                height: IMG_H as u8,
+                // Replaced during initialisation.
+                shape: Shape::FT9348W,
+                variant: Variant::Ft9348w,
                 firmware_version: 0,
                 agc_version: 0,
             },
         };
 
-        sensor.initialize(firmware)?;
+        sensor.initialize()?;
         Ok(sensor)
     }
 
@@ -196,7 +197,29 @@ impl Ft9201 {
             )
             .wait()
             .with_context(|| format!("USB control OUT request 0x{req:02x}"))?;
+        usb_debug(&format!(
+            "out req={req:02x} val={value:04x} idx={index:04x}"
+        ));
         Ok(())
+    }
+
+    /// Send a request whose STALL is expected (the vendor driver probes 0x6f
+    /// on this bridge and ignores the failure).
+    fn ctrl_out_tolerate(&self, req: u8, value: u16, index: u16) {
+        let _ = self
+            .interface
+            .control_out(
+                ControlOut {
+                    control_type: ControlType::Vendor,
+                    recipient: Recipient::Device,
+                    request: req,
+                    value,
+                    index,
+                    data: &[],
+                },
+                TIMEOUT,
+            )
+            .wait();
     }
 
     fn ctrl_in(&self, req: u8, value: u16, index: u16, len: usize) -> Result<Vec<u8>> {
@@ -221,6 +244,10 @@ impl Ft9201 {
                 data.len()
             );
         }
+        usb_debug(&format!(
+            "in  req={req:02x} val={value:04x} idx={index:04x} len={len} data={}",
+            hex(&data)
+        ));
         Ok(data)
     }
 
@@ -243,25 +270,59 @@ impl Ft9201 {
         Ok(self.reg_read(REG_CHIP_ID, 2)? == CHIP_ID)
     }
 
-    fn initialize(&mut self, firmware: &[u8]) -> Result<()> {
-        if !self.firmware_running()? {
-            self.download_firmware(firmware)?;
+    fn read_size(&self) -> Result<(u8, u8)> {
+        Ok((
+            self.reg_read(REG_WIDTH, 1)?[0],
+            self.reg_read(REG_HEIGHT, 1)?[0],
+        ))
+    }
+
+    fn initialize(&mut self) -> Result<()> {
+        // Boot the firmware on every open. This is what both FocalTech's
+        // driver and the working reference implementation do; without it the
+        // 96x96 scan engine stops detecting fingers after the previous handle
+        // is closed.
+        match self.try_variant(Variant::Ft9348w) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                eprintln!("ofr: FT9348W firmware did not start ({e:#}); trying FT9338W");
+            }
+        }
+        self.try_variant(Variant::Ft9338w)
+    }
+
+    fn try_variant(&mut self, variant: Variant) -> Result<()> {
+        let firmware = firmware::read(variant)?;
+        match variant {
+            Variant::Ft9348w => self.download_firmware_9348(&firmware)?,
+            Variant::Ft9338w => self.download_firmware_9338(&firmware)?,
         }
 
-        let width = self.reg_read(REG_WIDTH, 1)?[0];
-        let height = self.reg_read(REG_HEIGHT, 1)?[0];
-        if width as usize != IMG_W || height as usize != IMG_H {
-            bail!("unsupported sensor size {width}x{height} (expected {IMG_W}x{IMG_H})");
+        let (w, h) = self.read_size()?;
+        let shape = variant.shape();
+        if w as usize != shape.w || h as usize != shape.h {
+            bail!(
+                "{} firmware started but reported {}x{}",
+                variant.label(),
+                w,
+                h
+            );
         }
+        self.configure(variant)
+    }
 
-        self.wake()?;
-        self.reg_read(0x76, 1)?;
-        self.reg_write(0x1e, 0)?;
-        self.reg_write(0x1f, 0)?;
-        std::thread::sleep(Duration::from_millis(10));
+    fn configure(&mut self, variant: Variant) -> Result<()> {
+        if variant == Variant::Ft9338w {
+            self.wake()?;
+            self.reg_read(0x76, 1)?;
+            self.reg_write(0x1e, 0)?;
+            self.reg_write(0x1f, 0)?;
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
         let firmware_version = self.reg_read(REG_FW_VER, 1)?[0];
         let agc_version = self.reg_read(REG_AGC_VER, 1)?[0];
+        let (w, h) = self.read_size()?;
 
         // Sensor mode setup, values as sent by the vendor driver.
         self.reg_write(0x01, 0x01)?;
@@ -270,18 +331,36 @@ impl Ft9201 {
         if self.reg_read(0x30, 1)?[0] != 0xbb {
             bail!("sensor mode register readback mismatch");
         }
+        if variant == Variant::Ft9348w {
+            self.reg_write(0x22, 0x00)?;
+            self.reg_write(0x23, 0x0e)?;
+        }
         self.reg_read(REG_CHIP_ID, 2)?;
 
+        let shape = variant.shape();
+        if w as usize != shape.w || h as usize != shape.h {
+            bail!(
+                "sensor reported unsupported size {}x{} for {}",
+                w,
+                h,
+                variant.label()
+            );
+        }
+
         self.info = SensorInfo {
-            width,
-            height,
+            shape,
+            variant,
             firmware_version,
             agc_version,
         };
         Ok(())
     }
 
-    fn download_firmware(&mut self, firmware: &[u8]) -> Result<()> {
+    /// Legacy 88x88 FT9338W download sequence.
+    fn download_firmware_9338(&mut self, firmware: &[u8]) -> Result<()> {
+        if !crate::firmware::is_valid(Variant::Ft9338w, firmware) {
+            bail!("FT9338W firmware is invalid (wrong size or checksum)");
+        }
         let mut padded = firmware.to_vec();
         let rem = padded.len() % FW_CHUNK;
         if rem != 0 {
@@ -324,10 +403,7 @@ impl Ft9201 {
         self.ctrl_out(REQ_XFER, FW_CHUNK as u16, 0)?;
 
         for chunk in padded.chunks(FW_CHUNK) {
-            self.writer
-                .write_all(chunk)
-                .context("sending firmware over bulk OUT")?;
-            self.writer.flush().context("flushing firmware chunk")?;
+            self.write_bulk(chunk)?;
         }
         std::thread::sleep(Duration::from_millis(5));
 
@@ -361,7 +437,101 @@ impl Ft9201 {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        bail!("sensor did not start after firmware download")
+        bail!("sensor did not start after FT9338W firmware download")
+    }
+
+    /// 96x96 FT9348W download sequence recovered from FocalTech's driver.
+    fn download_firmware_9348(&mut self, firmware: &[u8]) -> Result<()> {
+        if !crate::firmware::is_valid(Variant::Ft9348w, firmware) {
+            bail!("FT9348W firmware is invalid (wrong size or checksum)");
+        }
+        let mut padded = firmware.to_vec();
+        let rem = padded.len() % FW_CHUNK;
+        if rem != 0 {
+            padded.resize(padded.len() + (FW_CHUNK - rem), 0);
+        }
+
+        // The vendor driver probes the newer SIU command first; this bridge
+        // stalls it, which is expected.
+        self.ctrl_out(REQ_PREPARE, PREPARE_READ, 0)?;
+        self.ctrl_out_tolerate(0x6f, 0x0000, 0xff00);
+        self.ctrl_out(REQ_PREPARE, PREPARE_READ, 0)?;
+        self.ctrl_out_tolerate(0x6f, 0x0020, 0x9180);
+        self.ctrl_out(REQ_PREPARE, PREPARE_READ, 0)?;
+        self.ctrl_out_tolerate(0x6f, 0x0000, 0xff00);
+        self.ctrl_out(REQ_PREPARE, PREPARE_READ, 0)?;
+        self.ctrl_out_tolerate(0x6f, 0x0020, 0x9180);
+        for _ in 0..4 {
+            self.wake()?;
+            std::thread::sleep(Duration::from_millis(5));
+            self.reg_read(REG_CHIP_ID, 2)?;
+        }
+
+        // Vendor bootloader entry.
+        self.ctrl_out(REQ_BOOT_ENTER, 0x9001, 0)?;
+        std::thread::sleep(Duration::from_millis(20));
+        self.ctrl_in(REQ_BOOT_EDITION, 0, 0, 1)?;
+        self.ctrl_out(REQ_BOOT_ENTER, 0x0603, 0x00f9)?;
+        std::thread::sleep(Duration::from_millis(20));
+        self.ctrl_out(REQ_PREPARE, PREPARE_WRITE, 0)?;
+        self.ctrl_out(REQ_XFER, 4, 0x85c0)?;
+        self.write_bulk(&[0x11, 0xee, 0x02, 0x00])?;
+        self.ctrl_out(REQ_REG_WRITE_BOOT, 0x0001, 0x00a4)?;
+        self.ctrl_in(0x30, 0, 0x85c0, 2)?;
+        self.ctrl_in(0x65, 0, 0x00c8, 1)?;
+        self.ctrl_out(0x66, 0x00df, 0x00c8)?;
+        self.ctrl_out(0x66, 0x001d, 0x00f1)?;
+        self.ctrl_in(0x65, 0, 0x00f4, 1)?;
+        self.ctrl_out(0x66, 0x0001, 0x00f4)?;
+        self.ctrl_in(0x65, 0, 0x00f3, 1)?;
+        self.ctrl_out(0x66, 0x0000, 0x00f4)?;
+        self.wake()?;
+        self.reg_read(0x76, 1)?;
+        self.reg_write(0x1e, 0)?;
+        self.reg_write(0x1f, 0)?;
+        std::thread::sleep(Duration::from_millis(10));
+        self.reg_read(REG_FW_VER, 1)?;
+        self.reg_read(REG_AGC_VER, 1)?;
+        self.ctrl_out(REQ_BOOT_HOLD, 0, 0)?;
+        std::thread::sleep(Duration::from_millis(12));
+
+        self.ctrl_out(REQ_PREPARE, PREPARE_INIT, 0)?;
+        self.ctrl_out(REQ_PREPARE, PREPARE_WRITE, 0)?;
+        let bridge = self.ctrl_in(REQ_BRIDGE_VER, 0, 0, 2)?;
+        self.ctrl_out(REQ_XFER, FW_CHUNK as u16, 0)?;
+        for chunk in padded.chunks(FW_CHUNK) {
+            self.write_bulk(chunk)?;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(150));
+        self.ctrl_out(REQ_RUN_FW, 0, 0)?;
+        std::thread::sleep(Duration::from_millis(20));
+        self.ctrl_out(REQ_RUN_FW, 0, 0)?;
+        std::thread::sleep(Duration::from_millis(90));
+
+        for _ in 0..40 {
+            if self.firmware_running()? {
+                eprintln!(
+                    "ofr: sensor firmware loaded (FT9348W, bridge {})",
+                    hex(&bridge)
+                );
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        bail!("sensor did not start after FT9348W firmware download")
+    }
+
+    fn write_bulk(&mut self, data: &[u8]) -> Result<()> {
+        usb_debug(&format!(
+            "bulk out len={} head={}",
+            data.len(),
+            hex(&data[..data.len().min(8)])
+        ));
+        self.writer
+            .write_all(data)
+            .context("sending data over bulk OUT")?;
+        self.writer.flush().context("flushing bulk OUT data")
     }
 
     fn read_bulk(&mut self, len: usize) -> Result<Vec<u8>> {
@@ -369,6 +539,10 @@ impl Ft9201 {
         self.reader
             .read_exact(&mut buf)
             .with_context(|| format!("short bulk IN read ({len} bytes expected)"))?;
+        usb_debug(&format!(
+            "bulk in  len={len} head={}",
+            hex(&buf[..buf.len().min(8)])
+        ));
         Ok(buf)
     }
 
@@ -390,12 +564,17 @@ impl Ft9201 {
         Ok(self.reg_read(REG_STATE, 1)?[0] == 1)
     }
 
+    fn image_xfer(&self) -> usize {
+        self.info.shape.size() + IMG_HDR
+    }
+
     fn read_image(&mut self) -> Result<Option<Vec<u8>>> {
         self.reg_read(REG_CHIP_ID, 2)?;
         self.ctrl_out(REQ_PREPARE, PREPARE_INIT, 0)?;
         self.ctrl_out(REQ_PREPARE, PREPARE_READ, 0)?;
-        self.ctrl_out(REQ_XFER, IMG_XFER as u16, IMG_ADDR)?;
-        let data = self.read_bulk(IMG_XFER)?;
+        let size = self.image_xfer();
+        self.ctrl_out(REQ_XFER, size as u16, IMG_ADDR)?;
+        let data = self.read_bulk(size)?;
         let image = data[IMG_HDR..].to_vec();
 
         // Re-triggering while the finger is down returns the previous frame.
@@ -406,7 +585,7 @@ impl Ft9201 {
         Ok(Some(image))
     }
 
-    /// Wait for a new finger touch and return a fresh 88x88 frame.
+    /// Wait for a new finger touch and return a fresh frame.
     ///
     /// Returns `Ok(None)` on timeout and `Err(CaptureError::Cancelled)` when
     /// the caller's cancellation flag is raised.
@@ -427,6 +606,10 @@ impl Ft9201 {
             }
             if !armed {
                 self.arm()?;
+                if !self.settled {
+                    std::thread::sleep(Duration::from_secs(5));
+                    self.settled = true;
+                }
                 armed = true;
             }
 
@@ -435,20 +618,33 @@ impl Ft9201 {
                 continue;
             }
 
-            // Finger detected. Wait up to 300 ms for the processed frame.
-            let mut ready = false;
-            for _ in 0..30 {
-                if cancelled() {
-                    return Err(CaptureError::Cancelled);
+            // Finger detected. The 88x88 firmware sets REG_STATE to 1 when
+            // the processed frame is ready. The 96x96 firmware leaves it at
+            // 0xa0; FocalTech's driver simply waits ~180 ms and reads.
+            if self.info.variant == Variant::Ft9348w {
+                std::thread::sleep(Duration::from_millis(180));
+            } else {
+                let mut ready = false;
+                for _ in 0..30 {
+                    if cancelled() {
+                        return Err(CaptureError::Cancelled);
+                    }
+                    if self.image_ready()? {
+                        ready = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
                 }
-                if self.image_ready()? {
-                    ready = true;
-                    break;
+                if !ready {
+                    // Detection without a processed frame: re-arm and wait again.
+                    armed = false;
+                    continue;
                 }
-                std::thread::sleep(Duration::from_millis(10));
             }
-            if !ready {
-                // Detection without a processed frame: re-arm and wait again.
+
+            if !self.finger_present()? {
+                // The finger was lifted before the capture completed; the
+                // buffer would be stale/blank.
                 armed = false;
                 continue;
             }
@@ -500,6 +696,12 @@ impl Ft9201 {
 
 fn hex(data: &[u8]) -> String {
     data.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn usb_debug(msg: &str) {
+    if std::env::var_os("OFR_USB_DEBUG").is_some() {
+        eprintln!("usb: {msg}");
+    }
 }
 
 /// Compare the firmware readback with what was written.

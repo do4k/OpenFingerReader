@@ -23,13 +23,15 @@ pub fn run(verbose: bool) -> Result<()> {
         ui::heading("Environment");
         ui::kv("State directory", &storage::root().display().to_string());
         ui::kv("Threshold", &format!("{:.2}", crate::threshold()));
-        for path in firmware::candidate_paths() {
-            let state = match std::fs::read(&path) {
-                Ok(data) if firmware::is_valid(&data) => "valid".to_string(),
-                Ok(_) => "invalid checksum".to_string(),
-                Err(_) => "missing".to_string(),
-            };
-            ui::kv(&path.display().to_string(), &state);
+        for variant in firmware::Variant::ALL {
+            for path in firmware::candidate_paths(variant) {
+                let state = match std::fs::read(&path) {
+                    Ok(data) if firmware::is_valid(variant, &data) => "valid".to_string(),
+                    Ok(_) => "invalid checksum".to_string(),
+                    Err(_) => "missing".to_string(),
+                };
+                ui::kv(&path.display().to_string(), &state);
+            }
         }
     }
 
@@ -143,20 +145,32 @@ fn check_permissions() -> bool {
 }
 
 fn check_firmware() -> bool {
-    match firmware::find() {
-        Some(path) => {
-            ui::check(true, "Sensor firmware", &path.display().to_string());
-            true
-        }
-        None => {
-            ui::check(
-                false,
-                "Sensor firmware",
-                "missing; run `sudo ofr firmware extract-vendor --install`",
-            );
-            false
+    let mut any = false;
+    let mut all = true;
+    for variant in firmware::Variant::ALL {
+        match firmware::find(variant) {
+            Some(path) => {
+                ui::check(
+                    true,
+                    "Sensor firmware",
+                    &format!("{}: {}", variant.label(), path.display()),
+                );
+                any = true;
+            }
+            None => {
+                ui::check(
+                    false,
+                    "Sensor firmware",
+                    &format!("{}: missing", variant.label()),
+                );
+                all = false;
+            }
         }
     }
+    if any && !all {
+        ui::warn("install both firmware images with `sudo ofr firmware extract-vendor --install`");
+    }
+    any
 }
 
 fn check_daemon() -> bool {

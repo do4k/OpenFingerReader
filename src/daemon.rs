@@ -20,11 +20,9 @@ use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{OwnedObjectPath, Value};
 
 use crate::dbus::FprintError;
-use crate::matcher::{coverage, match_score, preprocess};
+use crate::matcher::{Shape, coverage, match_score, preprocess};
 use crate::usb::{CaptureError, Ft9201};
-use crate::{
-    D_BUS_NAME, DEVICE_PATH, MANAGER_PATH, MIN_COVERAGE, NUM_ENROLL_STAGES, firmware, storage, usb,
-};
+use crate::{D_BUS_NAME, DEVICE_PATH, MANAGER_PATH, MIN_COVERAGE, NUM_ENROLL_STAGES, storage, usb};
 
 const IFACE: &str = "net.reactivated.Fprint.Device";
 
@@ -558,7 +556,7 @@ enum Event {
     FingerPresent(bool),
     Stage(usize),
     Retry(String),
-    EnrollDone(Vec<Vec<u8>>),
+    EnrollDone(Shape, Vec<Vec<u8>>),
     EnrollFailed(String),
     VerifyMatch(f64),
     VerifyNoMatch(f64),
@@ -583,8 +581,8 @@ fn enroll_worker(
         if cancel.load(Ordering::Relaxed) {
             return Err(CaptureError::Cancelled);
         }
-        let firmware = firmware::read().map_err(CaptureError::Other)?;
-        let mut sensor = Ft9201::open_with_firmware(&firmware).map_err(CaptureError::Other)?;
+        let mut sensor = Ft9201::open().map_err(CaptureError::Other)?;
+        let shape = sensor.info.shape;
 
         let deadline = Instant::now() + Duration::from_secs(180);
         let mut images: Vec<Vec<u8>> = Vec::with_capacity(NUM_ENROLL_STAGES);
@@ -603,7 +601,7 @@ fn enroll_worker(
             };
             let _ = tx.send(Event::FingerPresent(true));
 
-            let cov = coverage(&frame);
+            let cov = coverage(&frame, shape);
             debug(&format!(
                 "enroll stage {}/{} coverage {cov:.2}",
                 images.len() + 1,
@@ -630,7 +628,7 @@ fn enroll_worker(
             }
         }
 
-        let _ = tx.send(Event::EnrollDone(images));
+        let _ = tx.send(Event::EnrollDone(shape, images));
         Ok(())
     })();
 
@@ -667,22 +665,36 @@ fn verify_worker(
         } else {
             vec![finger.clone()]
         };
-        let mut templates: Vec<Vec<u8>> = Vec::new();
+        let mut stored = Vec::new();
         for f in &fingers {
             match storage::load(&username, f) {
-                Ok(images) => templates.extend(images),
+                Ok(template) => stored.push(template),
                 Err(e) => debug(&format!("cannot load {f}: {e:#}")),
             }
         }
+
+        let mut sensor = Ft9201::open().map_err(CaptureError::Other)?;
+        let shape = sensor.info.shape;
+        let mut templates: Vec<Vec<u8>> = Vec::new();
+        for template in stored {
+            if template.shape == shape {
+                templates.extend(template.images);
+            } else {
+                debug(&format!(
+                    "skipping {}x{} template on a {} sensor",
+                    template.shape.w,
+                    template.shape.h,
+                    shape.label()
+                ));
+            }
+        }
         if templates.is_empty() {
-            let _ = tx.send(Event::VerifyFailed(
-                "no enrolled fingerprints are readable".into(),
-            ));
+            let _ = tx.send(Event::VerifyFailed(format!(
+                "no enrolled fingerprints for {} are readable",
+                shape.label()
+            )));
             return Ok(());
         }
-
-        let firmware = firmware::read().map_err(CaptureError::Other)?;
-        let mut sensor = Ft9201::open_with_firmware(&firmware).map_err(CaptureError::Other)?;
 
         let deadline = Instant::now() + Duration::from_secs(60);
         let frame = loop {
@@ -696,7 +708,7 @@ fn verify_worker(
             };
             let _ = tx.send(Event::FingerPresent(true));
 
-            let cov = coverage(&frame);
+            let cov = coverage(&frame, shape);
             debug(&format!("verify coverage {cov:.2}"));
             if cov < MIN_COVERAGE {
                 let _ = tx.send(Event::Retry("verify-finger-not-centered".into()));
@@ -711,10 +723,10 @@ fn verify_worker(
         };
 
         let threshold = crate::threshold();
-        let probe = preprocess(&frame);
+        let probe = preprocess(&frame, shape);
         let mut best = -1.0f64;
         for template in &templates {
-            let templ = preprocess(template);
+            let templ = preprocess(template, shape);
             let score = match_score(&templ, &probe, threshold);
             if score > best {
                 best = score;
@@ -786,16 +798,18 @@ async fn run_enroll(
             Event::Retry(status) => {
                 emit_enroll(&conn, &status, false).await;
             }
-            Event::EnrollDone(images) => match storage::save(&username, &finger, &images) {
-                Ok(path) => {
-                    debug(&format!("saved {}", path.display()));
-                    emit_enroll(&conn, "enroll-completed", true).await;
+            Event::EnrollDone(shape, images) => {
+                match storage::save(&username, &finger, shape, &images) {
+                    Ok(path) => {
+                        debug(&format!("saved {}", path.display()));
+                        emit_enroll(&conn, "enroll-completed", true).await;
+                    }
+                    Err(e) => {
+                        eprintln!("ofrd: cannot save fingerprint: {e:#}");
+                        emit_enroll(&conn, "enroll-failed", true).await;
+                    }
                 }
-                Err(e) => {
-                    eprintln!("ofrd: cannot save fingerprint: {e:#}");
-                    emit_enroll(&conn, "enroll-failed", true).await;
-                }
-            },
+            }
             Event::EnrollFailed(message) => {
                 eprintln!("ofrd: enrollment failed: {message}");
                 emit_enroll(&conn, "enroll-failed", true).await;

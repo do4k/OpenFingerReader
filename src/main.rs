@@ -5,7 +5,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
-use openfingerprint::matcher::{IMG_H, IMG_W, coverage};
+use openfingerprint::firmware::Variant;
+use openfingerprint::matcher::{Shape, coverage};
 use openfingerprint::{VERSION, dbus, doctor, firmware, storage, ui, usb};
 
 #[derive(Parser)]
@@ -122,7 +123,7 @@ enum FirmwareCommand {
         /// Install into /usr/lib/firmware/focaltech (requires root).
         #[arg(long)]
         install: bool,
-        /// Write the extracted blob here instead of ./ft9338_93a9.bin.
+        /// Directory for the extracted firmware images (default: current directory).
         #[arg(long)]
         out: Option<PathBuf>,
     },
@@ -132,7 +133,7 @@ enum FirmwareCommand {
         /// Install into /usr/lib/firmware/focaltech (requires root).
         #[arg(long)]
         install: bool,
-        /// Write the extracted blob here instead of ./ft9338_93a9.bin.
+        /// Directory for the extracted firmware images (default: current directory).
         #[arg(long)]
         out: Option<PathBuf>,
     },
@@ -287,19 +288,25 @@ fn info() -> Result<()> {
         summary.product, summary.bus, summary.address
     ));
 
-    let fw_path = firmware::require()?;
-    ui::kv("Firmware", &fw_path.display().to_string());
-
     let sensor = usb::Ft9201::open().context("opening the sensor")?;
     let info = &sensor.info;
     ui::success("Sensor initialised");
     ui::kv("Chip ID", "a5 5a");
-    ui::kv("Image size", &format!("{}x{}", info.width, info.height));
+    ui::kv("Sensor", info.variant.label());
+    ui::kv("Image size", &info.shape.label());
     ui::kv(
         "Firmware version",
         &format!("0x{:02x}", info.firmware_version),
     );
     ui::kv("AGC version", &format!("0x{:02x}", info.agc_version));
+    for variant in Variant::ALL {
+        if let Some(path) = firmware::find(variant) {
+            ui::kv(
+                "Firmware file",
+                &format!("{}: {}", variant.label(), path.display()),
+            );
+        }
+    }
     Ok(())
 }
 
@@ -320,14 +327,15 @@ fn capture(out: &Path, raw: Option<&Path>, timeout_secs: u64) -> Result<()> {
         Err(usb::CaptureError::Other(e)) => return Err(e),
     };
 
-    let cov = coverage(&image);
+    let shape = sensor.info.shape;
+    let cov = coverage(&image, shape);
     let min = image.iter().copied().min().unwrap_or(0);
     let max = image.iter().copied().max().unwrap_or(0);
     let mut unique = image.clone();
     unique.sort_unstable();
     unique.dedup();
 
-    write_png(out, &image)?;
+    write_png(out, &image, shape)?;
     ui::success(&format!("Saved {}", out.display()));
     if let Some(raw_path) = raw {
         std::fs::write(raw_path, &image)
@@ -347,15 +355,15 @@ fn capture(out: &Path, raw: Option<&Path>, timeout_secs: u64) -> Result<()> {
     Ok(())
 }
 
-fn write_png(path: &Path, image: &[u8]) -> Result<()> {
+fn write_png(path: &Path, image: &[u8], shape: Shape) -> Result<()> {
     let scale = 4usize;
-    let width = (IMG_W * scale) as u32;
-    let height = (IMG_H * scale) as u32;
+    let width = (shape.w * scale) as u32;
+    let height = (shape.h * scale) as u32;
     let mut pixels = vec![0u8; (width * height) as usize];
 
-    for y in 0..IMG_H * scale {
-        for x in 0..IMG_W * scale {
-            pixels[y * width as usize + x] = image[(y / scale) * IMG_W + (x / scale)];
+    for y in 0..shape.h * scale {
+        for x in 0..shape.w * scale {
+            pixels[y * width as usize + x] = image[(y / scale) * shape.w + (x / scale)];
         }
     }
 
@@ -374,30 +382,37 @@ fn write_png(path: &Path, image: &[u8]) -> Result<()> {
 
 fn firmware_status() -> Result<()> {
     println!("\n{}", ui::bold("Sensor firmware"));
-    let mut found = false;
-    for path in firmware::candidate_paths() {
-        let (ok, detail) = match std::fs::read(&path) {
-            Ok(data) if firmware::is_valid(&data) => {
-                found = true;
-                (true, "valid".to_string())
-            }
-            Ok(data) => (
-                false,
-                format!(
-                    "invalid: {} bytes, sha256 {}",
-                    data.len(),
-                    &firmware::sha256_hex(&data)[..16]
+    let mut all_ok = true;
+    for variant in Variant::ALL {
+        let mut found = false;
+        for path in firmware::candidate_paths(variant) {
+            let (ok, detail) = match std::fs::read(&path) {
+                Ok(data) if firmware::is_valid(variant, &data) => {
+                    found = true;
+                    (true, "valid".to_string())
+                }
+                Ok(data) => (
+                    false,
+                    format!(
+                        "invalid: {} bytes, sha256 {}",
+                        data.len(),
+                        &firmware::sha256_hex(&data)[..16]
+                    ),
                 ),
-            ),
-            Err(_) => (false, "missing".to_string()),
-        };
-        ui::check(ok, &path.display().to_string(), &detail);
+                Err(_) => (false, "missing".to_string()),
+            };
+            ui::check(ok, &path.display().to_string(), &detail);
+        }
+        if !found {
+            ui::check(false, &format!("{} firmware", variant.label()), "missing");
+            all_ok = false;
+        }
     }
-    if found {
-        ui::success("A valid firmware blob is available.");
+    if all_ok {
+        ui::success("Both sensor firmware images are available.");
         Ok(())
     } else {
-        bail!("no valid firmware found; run `sudo ofr firmware extract-vendor --install`")
+        bail!("firmware is missing; run `sudo ofr firmware extract-vendor --install`")
     }
 }
 
@@ -410,8 +425,8 @@ fn require_root(action: &str) -> Result<()> {
 
 fn firmware_extract(path: &Path, install: bool, out: Option<&Path>) -> Result<()> {
     ui::info(&format!("Reading {}", path.display()));
-    let data = firmware::extract_from_file(path)?;
-    finish_firmware(data, install, out)
+    let blobs = firmware::extract_all_from_file(path)?;
+    finish_firmware(blobs, install, out)
 }
 
 fn firmware_extract_vendor(install: bool, out: Option<&Path>) -> Result<()> {
@@ -420,33 +435,51 @@ fn firmware_extract_vendor(install: bool, out: Option<&Path>) -> Result<()> {
     firmware::fetch_vendor_deb(&tmp)?;
     ui::success("Vendor package checksum verified");
 
-    let result = firmware::extract_from_file(&tmp);
+    let result = firmware::extract_all_from_file(&tmp);
     let _ = std::fs::remove_file(&tmp);
-    let data = result?;
-    finish_firmware(data, install, out)
+    finish_firmware(result?, install, out)
 }
 
-fn finish_firmware(data: Vec<u8>, install: bool, out: Option<&Path>) -> Result<()> {
-    if !firmware::is_valid(&data) {
-        bail!("extracted firmware has the wrong size or checksum");
+fn finish_firmware(
+    blobs: Vec<(Variant, Vec<u8>)>,
+    install: bool,
+    out: Option<&Path>,
+) -> Result<()> {
+    if blobs.is_empty() {
+        bail!("no firmware images were found");
     }
-    ui::success(&format!(
-        "Extracted {} bytes (sha256 {})",
-        data.len(),
-        &firmware::sha256_hex(&data)[..16]
-    ));
+    for (variant, data) in &blobs {
+        if !firmware::is_valid(*variant, data) {
+            bail!(
+                "extracted {} firmware has the wrong size or checksum",
+                variant.label()
+            );
+        }
+        ui::success(&format!(
+            "Extracted {} ({} bytes, sha256 {})",
+            variant.label(),
+            data.len(),
+            &firmware::sha256_hex(data)[..16]
+        ));
+    }
 
     if install {
         require_root("firmware extract --install")?;
-        let path = firmware::install(&data, None)?;
-        ui::success(&format!("Installed {}", path.display()));
+        for (variant, data) in &blobs {
+            let path = firmware::install(data, *variant, None)?;
+            ui::success(&format!("Installed {}", path.display()));
+        }
     } else {
-        let path = out
+        let dir = out
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from(firmware::FW_NAME));
-        std::fs::write(&path, &data).with_context(|| format!("writing {}", path.display()))?;
-        ui::success(&format!("Saved {}", path.display()));
-        ui::info("Install it with `sudo ofr firmware install <file>`.");
+            .unwrap_or_else(|| PathBuf::from("."));
+        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        for (variant, data) in &blobs {
+            let path = dir.join(variant.file_name());
+            std::fs::write(&path, data).with_context(|| format!("writing {}", path.display()))?;
+            ui::success(&format!("Saved {}", path.display()));
+        }
+        ui::info("Install them with `sudo ofr firmware install <file>`.");
     }
     Ok(())
 }
@@ -454,7 +487,16 @@ fn finish_firmware(data: Vec<u8>, install: bool, out: Option<&Path>) -> Result<(
 fn firmware_install(path: &Path, dest: Option<&Path>) -> Result<()> {
     require_root("firmware install")?;
     let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let path = firmware::install(&data, dest)?;
-    ui::success(&format!("Installed {}", path.display()));
+    let variant = Variant::ALL
+        .iter()
+        .copied()
+        .find(|variant| firmware::is_valid(*variant, &data))
+        .context("file is not a known FT9201 firmware image")?;
+    let path = firmware::install(&data, variant, dest)?;
+    ui::success(&format!(
+        "Installed {} ({})",
+        path.display(),
+        variant.label()
+    ));
     Ok(())
 }
